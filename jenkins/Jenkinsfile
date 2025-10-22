@@ -1,0 +1,60 @@
+pipeline {
+  agent any
+  environment {
+    // Set this to your Docker Hub username AFTER downloading: e.g., 'saurabh123'
+    DOCKERHUB_USER = '<REPLACE_ME_DOCKERHUB_USER>'
+    IMAGE = "${DOCKERHUB_USER}/ci-cd-demo"
+  }
+  stages {
+    stage('Checkout') {
+      steps {
+        // Jenkins will use the SCM config from the job, so this is optional.
+        checkout scm
+      }
+    }
+    stage('Build Image') {
+      steps {
+        sh 'docker build -t $IMAGE:latest .'
+      }
+    }
+    stage('Test Container') {
+      steps {
+        sh 'docker run -d --rm -p 3000:3000 --name ci_test $IMAGE:latest'
+        sh 'sleep 5 && curl -f http://localhost:3000/healthz'
+        sh 'docker stop ci_test'
+      }
+    }
+    stage('Push Image') {
+      steps {
+        withCredentials([usernamePassword(credentialsId: 'dockerhub-creds', usernameVariable: 'USER', passwordVariable: 'PASS')]) {
+          sh 'echo $PASS | docker login -u $USER --password-stdin'
+          // Re-tag using the username from credentials (safer if env var not updated)
+          sh 'docker tag $IMAGE:latest $USER/ci-cd-demo:latest'
+          sh 'docker push $USER/ci-cd-demo:latest'
+          // Also push a commit SHA tag for traceability
+          sh 'IMAGE_TAG=$(git rev-parse --short HEAD) && docker tag $USER/ci-cd-demo:latest $USER/ci-cd-demo:$IMAGE_TAG && docker push $USER/ci-cd-demo:$IMAGE_TAG'
+          // Update env IMAGE to use USER for subsequent steps in this run
+          sh 'echo IMAGE=$USER/ci-cd-demo > image.env'
+          script {
+            env.IMAGE = sh(script: "awk -F= '/^IMAGE=/{print $2}' image.env", returnStdout: true).trim()
+          }
+        }
+      }
+    }
+    stage('Deploy to K3s') {
+      steps {
+        sh 'sed -i "s#DOCKERHUB_USER/ci-cd-demo:latest#$IMAGE:latest#g" k8s/deployment.yaml'
+        sh 'kubectl apply -f k8s/deployment.yaml'
+        sh 'kubectl apply -f k8s/service.yaml'
+        sh 'kubectl rollout status deployment/ci-cd-demo --timeout=120s'
+      }
+    }
+  }
+  post {
+    success { echo '✅ Deployed successfully' }
+    failure { echo '❌ Deployment failed' }
+    always {
+      sh 'docker logout || true'
+    }
+  }
+}
